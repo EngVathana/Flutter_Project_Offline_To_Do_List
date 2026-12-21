@@ -4,20 +4,22 @@ import 'task.dart';
 
 class TaskList {
   final String id;
+  final DateTime createdOn;
 
   String _name;
-  final RepeatRule _repeatRule;
+  final RepeatRule repeatRule;
   final List<Task> _tasks = [];
   final List<CompletionRecord> _history = [];
 
   TaskList({
     required this.id,
     required String name,
-    required RepeatRule repeatRule,
+    required this.repeatRule,
+    DateTime? createdOn,
     List<Task> tasks = const [],
     List<CompletionRecord> history = const [],
-  }) : _name = name.trim(),
-       _repeatRule = repeatRule {
+  }) : createdOn = _dateOnly(createdOn ?? DateTime.now()),
+       _name = name.trim() {
     if (id.trim().isEmpty) {
       throw ArgumentError('List ID cannot be empty.');
     }
@@ -34,8 +36,6 @@ class TaskList {
   }
 
   String get name => _name;
-
-  RepeatRule get repeatRule => _repeatRule;
 
   List<Task> get tasks => List<Task>.unmodifiable(_tasks);
 
@@ -91,5 +91,9 @@ class TaskList {
     if (name.isEmpty) {
       throw ArgumentError('List name cannot be empty.');
     }
+  }
+
+  static DateTime _dateOnly(DateTime date) {
+    return DateTime(date.year, date.month, date.day);
   }
 }
