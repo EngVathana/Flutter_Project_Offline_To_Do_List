@@ -1,5 +1,8 @@
-import 'dart:convert';
 import 'dart:io';
+
+import 'package:drift/native.dart';
+import 'package:drift/drift.dart' show driftRuntimeOptions, MigrationStrategy;
+import 'package:offlinetodolist/data/todo_database.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offlinetodolist/data/local_storage.dart';
@@ -14,19 +17,43 @@ import 'package:offlinetodolist/service/recurring_task_service.dart';
 import 'package:offlinetodolist/service/task_status_service.dart';
 
 void main() {
+  // These tests intentionally open independent SQLite connections to verify
+  // persistence and ordering. They never share a QueryExecutor.
+  driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
   late Directory directory;
   late File mainFile;
   late LocalStorage storage;
+  final opened = <LocalStorage>[];
+  LocalStorage newStorage({required Directory directory}) {
+    final result = LocalStorage(directory: directory);
+    opened.add(result);
+    return result;
+  }
+
+  Future<T> inspectDatabase<T>(Future<T> Function(TodoDatabase) action) async {
+    final db = TodoDatabase(
+      NativeDatabase(File('${directory.path}/offline_to_do_list.sqlite')),
+    );
+    try {
+      return await action(db);
+    } finally {
+      await db.close();
+    }
+  }
 
   setUp(() async {
     directory = await Directory.systemTemp.createTemp('offline_to_do_storage_');
     mainFile = File(
-      '${directory.path}${Platform.pathSeparator}offline_to_do_list.json',
+      '${directory.path}${Platform.pathSeparator}offline_to_do_list.sqlite',
     );
-    storage = LocalStorage(directory: directory);
+    storage = newStorage(directory: directory);
   });
 
   tearDown(() async {
+    for (final instance in opened) {
+      await instance.close();
+    }
+    opened.clear();
     // This directory is created exclusively for this test above.
     if (await directory.exists()) {
       await directory.delete(recursive: true);
@@ -34,26 +61,27 @@ void main() {
   });
 
   test(
-    'first launch returns an empty mutable list without creating a save',
+    'first launch creates SQLite and returns an empty mutable list',
     () async {
       final lists = await storage.loadLists();
 
       expect(lists, isEmpty);
-      expect(await mainFile.exists(), isFalse);
+      expect(await mainFile.exists(), isTrue);
       lists.add(_sampleList());
       expect(lists, hasLength(1));
     },
   );
 
-  test('repeated saves keep only one JSON data file', () async {
+  test('repeated saves use a real SQLite database', () async {
     final list = _sampleList();
     await storage.saveLists([list]);
     list.rename('Latest');
     await storage.saveLists([list]);
     expect((await storage.loadLists()).single.name, 'Latest');
-    expect((await directory.list().toList()).map((entry) => entry.path), [
-      mainFile.path,
-    ]);
+    expect(await mainFile.exists(), isTrue);
+    final databaseFile = File('${directory.path}/offline_to_do_list.sqlite');
+    final bytes = await databaseFile.openRead(0, 16).first;
+    expect(String.fromCharCodes(bytes), 'SQLite format 3\u0000');
   });
 
   test(
@@ -82,7 +110,7 @@ void main() {
         CompletionOutcome.notCompleted,
         CompletionOutcome.notCompleted,
       ]);
-      final reloaded = (await LocalStorage(
+      final reloaded = (await newStorage(
         directory: directory,
       ).loadLists(today: DateTime(2026, 12, 6))).single;
       expect(reloaded.tasks.single.id, refreshed.tasks.single.id);
@@ -166,10 +194,13 @@ void main() {
   test('saving an empty collection restores an empty collection', () async {
     await storage.saveLists([]);
 
-    expect(await LocalStorage(directory: directory).loadLists(), isEmpty);
-    final document = jsonDecode(await mainFile.readAsString());
-    expect(document['version'], 1);
-    expect(document['lists'], isEmpty);
+    expect(await newStorage(directory: directory).loadLists(), isEmpty);
+    expect(await mainFile.exists(), isTrue);
+    await inspectDatabase((db) async {
+      expect(await db.select(db.savedLists).get(), isEmpty);
+      expect(await db.select(db.savedTasks).get(), isEmpty);
+      expect(await db.select(db.savedOutcomes).get(), isEmpty);
+    });
   });
 
   test(
@@ -220,7 +251,7 @@ void main() {
       ];
 
       await storage.saveLists([source, ...others]);
-      final loaded = await LocalStorage(directory: directory).loadLists();
+      final loaded = await newStorage(directory: directory).loadLists();
 
       expect(loaded.map((list) => list.id), ['shopping', 'daily', 'weekly']);
       final restored = loaded.first;
@@ -287,7 +318,7 @@ void main() {
       recurring.completeTask(routine, task.id, DateTime(2026, 12, 4, 10));
       await storage.saveLists(lists);
 
-      final restored = (await LocalStorage(
+      final restored = (await newStorage(
         directory: directory,
       ).loadLists()).single;
       expect(restored.tasks.single.id, routine.tasks.single.id);
@@ -319,7 +350,7 @@ void main() {
       final list = _sampleList();
       final first = storage.saveLists([list]);
       list.rename('Second save');
-      final second = LocalStorage(directory: directory).saveLists([list]);
+      final second = newStorage(directory: directory).saveLists([list]);
       list.rename('Unsaved change');
 
       await Future.wait([first, second]);
@@ -330,7 +361,7 @@ void main() {
 
   test('a load waits for an already requested save', () async {
     final save = storage.saveLists([_sampleList()]);
-    final loaded = await LocalStorage(directory: directory).loadLists();
+    final loaded = await newStorage(directory: directory).loadLists();
     await save;
 
     expect(loaded.single.name, 'Shopping');
@@ -340,7 +371,7 @@ void main() {
     final nested = Directory(
       '${directory.path}${Platform.pathSeparator}nested',
     );
-    final nestedStorage = LocalStorage(directory: nested);
+    final nestedStorage = newStorage(directory: nested);
 
     await nestedStorage.saveLists([_sampleList()]);
 
@@ -348,68 +379,218 @@ void main() {
     expect((await nestedStorage.loadLists()).single.name, 'Shopping');
   });
 
-  test(
-    'unrecoverable data is reported and preserved instead of reset',
-    () async {
-      await mainFile.writeAsString('{broken json');
+  test('an unreadable SQLite file is reported and preserved', () async {
+    await mainFile.writeAsString('damaged SQLite database');
+    await expectLater(storage.loadLists(), throwsA(isA<Exception>()));
+    await expectLater(storage.saveLists([]), throwsA(isA<Exception>()));
+    expect(await mainFile.readAsString(), 'damaged SQLite database');
+  });
 
-      await expectLater(storage.loadLists(), throwsFormatException);
-      await expectLater(storage.saveLists([]), throwsFormatException);
-
-      expect(await mainFile.readAsString(), '{broken json');
-    },
-  );
-
-  test('a newer data version cannot be overwritten', () async {
+  test('future SQLite schemas are preserved and rejected', () async {
     await storage.saveLists([_sampleList()]);
-    await storage.saveLists([_sampleList()]);
-    final document = jsonDecode(await mainFile.readAsString());
-    document['version'] = 2;
-    final newerData = jsonEncode(document);
-    await mainFile.writeAsString(newerData);
-
-    await expectLater(
-      storage.loadLists(),
-      throwsA(isA<StorageVersionException>()),
+    await storage.close();
+    await inspectDatabase(
+      (db) => db.customStatement('PRAGMA user_version = 99'),
     );
-    await expectLater(
-      storage.saveLists([]),
-      throwsA(isA<StorageVersionException>()),
+    final reopened = newStorage(directory: directory);
+    final unsupported = throwsA(
+      predicate<Object>(
+        (error) =>
+            error.toString().contains('Unsupported SQLite schema version: 99'),
+      ),
     );
-    expect(await mainFile.readAsString(), newerData);
+    await expectLater(reopened.loadLists(), unsupported);
+    await expectLater(reopened.saveLists([]), unsupported);
   });
 
   test(
-    'a failed write preserves the last save and does not block later saves',
+    'a SQLite failure rolls back deleted rows and permits a later save',
     () async {
       await storage.saveLists([_sampleList()]);
-      final blocker = Directory('${mainFile.path}.tmp');
-      await blocker.create();
-      final changed = _sampleList()..rename('Changed');
-
-      await expectLater(
-        storage.saveLists([changed]),
-        throwsA(isA<FileSystemException>()),
+      await inspectDatabase(
+        (db) => db.customStatement(
+          "CREATE TRIGGER reject_save BEFORE INSERT ON saved_tasks BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END",
+        ),
       );
-      expect((await storage.loadLists()).single.name, 'Shopping');
-
-      await blocker.delete();
-      await storage.saveLists([changed]);
+      await expectLater(
+        storage.saveLists([_sampleList()..rename('Changed')]),
+        throwsA(isA<Exception>()),
+      );
+      final preserved = (await storage.loadLists()).single;
+      expect(preserved.name, 'Shopping');
+      expect(preserved.tasks.single.title, 'Buy eggs');
+      expect(preserved.history, hasLength(1));
+      await inspectDatabase(
+        (db) => db.customStatement('DROP TRIGGER reject_save'),
+      );
+      await storage.saveLists([_sampleList()..rename('Changed')]);
       expect((await storage.loadLists()).single.name, 'Changed');
     },
   );
 
-  test(
-    'an unfinished temporary write does not replace the saved data',
-    () async {
-      await storage.saveLists([_sampleList()]);
-      await File('${mainFile.path}.tmp').writeAsString('partial write');
+  test('version 1 SQLite data survives removing the import metadata table', () async {
+    final old = _VersionOneDatabase(NativeDatabase(mainFile));
+    try {
+      await old
+          .into(old.savedLists)
+          .insert(
+            SavedListsCompanion.insert(
+              id: 'existing',
+              name: 'Existing list',
+              normalizedName: 'existing list',
+              frequency: 'none',
+              createdOn: '2026-12-04T00:00:00.000',
+              position: 0,
+            ),
+          );
+      await old
+          .into(old.savedTasks)
+          .insert(
+            SavedTasksCompanion.insert(
+              listId: 'existing',
+              id: 'old-task',
+              title: 'Existing task',
+              priority: 'High',
+              isCompleted: true,
+              successorScheduled: false,
+              position: 0,
+            ),
+          );
+      await old
+          .into(old.savedOutcomes)
+          .insert(
+            SavedOutcomesCompanion.insert(
+              listId: 'existing',
+              taskId: 'old-task',
+              taskTitle: 'Existing task',
+              recordedAt: '2026-12-04T10:00:00.000Z',
+              frequencyAtRecording: 'none',
+              position: 0,
+            ),
+          );
+    } finally {
+      await old.close();
+    }
+    final restored = (await storage.loadLists()).single;
+    expect(restored.name, 'Existing list');
+    expect(restored.tasks.single.isCompleted, isTrue);
+    expect(restored.history.single.taskId, 'old-task');
+    await inspectDatabase((db) async {
+      expect(
+        (await db.customSelect('PRAGMA user_version').getSingle()).read<int>(
+          'user_version',
+        ),
+        2,
+      );
+      expect(
+        await db
+            .customSelect(
+              "SELECT name FROM sqlite_master WHERE name = 'storage_metadata'",
+            )
+            .get(),
+        isEmpty,
+      );
+    });
+    await storage.saveLists([restored..rename('Updated list')]);
+    expect(
+      (await newStorage(directory: directory).loadLists()).single.name,
+      'Updated list',
+    );
+  });
 
-      expect((await storage.loadLists()).single.name, 'Shopping');
-      await storage.saveLists([_sampleList()..rename('Next save')]);
-      expect((await storage.loadLists()).single.name, 'Next save');
+  test(
+    'save snapshots deep-copy tasks and collections before awaiting',
+    () async {
+      final list = _sampleList();
+      final pending = storage.saveLists([list]);
+      list.tasks.single.updateDetails(title: 'Unsaved task', priority: 'Low');
+      list.tasks.single.markPending();
+      list.addTask(Task(id: 'unsaved', title: 'Unsaved addition'));
+      list.removeHistoryForTask('task-1');
+      await pending;
+      final saved = (await storage.loadLists()).single;
+      expect(saved.tasks, hasLength(1));
+      expect(saved.tasks.single.title, 'Buy eggs');
+      expect(saved.tasks.single.description, 'A dozen\n"Large" eggs');
+      expect(saved.tasks.single.priority, 'High');
+      expect(saved.tasks.single.isCompleted, isTrue);
+      expect(saved.tasks.single.dueDate, DateTime(2026, 12, 6));
+      expect(saved.history, hasLength(1));
     },
   );
+
+  test('loading an unchanged period does not rewrite SQLite rows', () async {
+    final lists = <TaskList>[];
+    final forms = ListTaskService();
+    final routine = forms.createList(
+      lists: lists,
+      name: 'Routine',
+      frequency: RepeatFrequency.daily,
+      createdOn: DateTime(2026, 12, 4),
+    );
+    forms.addTask(
+      list: routine,
+      title: 'Exercise',
+      today: DateTime(2026, 12, 4),
+    );
+    await storage.saveLists(lists);
+    await inspectDatabase(
+      (db) => db.customStatement(
+        "CREATE TRIGGER reject_rewrite BEFORE DELETE ON saved_lists BEGIN SELECT RAISE(ABORT, 'unchanged period was rewritten'); END",
+      ),
+    );
+    final unchanged = (await storage.loadLists(today: DateTime(2026, 12, 4)))
+        .single;
+    expect(unchanged.tasks.single.id, routine.tasks.single.id);
+    expect(unchanged.history, isEmpty);
+    await inspectDatabase(
+      (db) => db.customStatement('DROP TRIGGER reject_rewrite'),
+    );
+    expect(
+      (await storage.loadLists(today: DateTime(2026, 12, 5))).single.history,
+      hasLength(1),
+    );
+  });
+
+  test(
+    'SQL foreign keys cascade children and preserve archived outcomes',
+    () async {
+      final list = _sampleList();
+      list.recordOutcome(
+        CompletionRecord(
+          taskId: 'archived',
+          taskTitle: 'Previous occurrence',
+          recordedAt: DateTime(2026, 12, 3),
+          frequencyAtRecording: RepeatFrequency.daily,
+          occurrenceNumber: 1,
+          outcome: CompletionOutcome.notCompleted,
+        ),
+      );
+      await storage.saveLists([list]);
+      await inspectDatabase((db) async {
+        expect(await db.select(db.savedOutcomes).get(), hasLength(2));
+        await db.delete(db.savedLists).go();
+        expect(await db.select(db.savedTasks).get(), isEmpty);
+        expect(await db.select(db.savedOutcomes).get(), isEmpty);
+      });
+      expect(await storage.loadLists(), isEmpty);
+    },
+  );
+
+  test('different lists can use the same task ID', () async {
+    final other = TaskList(
+      id: 'other',
+      name: 'Other',
+      repeatRule: const RepeatRule(RepeatFrequency.none),
+      createdOn: DateTime(2026, 12, 4),
+      tasks: [Task(id: 'task-1', title: 'Separate task')],
+    );
+    await storage.saveLists([_sampleList(), other]);
+    expect(
+      (await storage.loadLists()).last.tasks.single.title,
+      'Separate task',
+    );
+  });
 
   test(
     'a directory at the save path is an I/O error, not an empty checklist',
@@ -418,8 +599,14 @@ void main() {
 
       await expectLater(
         storage.loadLists(),
-        throwsA(isA<FileSystemException>()),
+        throwsA(
+          predicate<Object>(
+            (error) =>
+                error.toString().contains('unable to open database file'),
+          ),
+        ),
       );
+      expect(await Directory(mainFile.path).exists(), isTrue);
     },
   );
 
@@ -437,47 +624,52 @@ void main() {
     expect((await storage.loadLists()).single.name, 'Valid later save');
   });
 
-  final corruptions = <String, void Function(Map<String, dynamic>)>{
-    'unknown repeat schedule': (json) =>
-        json['lists'][0]['frequency'] = 'monthly',
-    'unknown completion outcome': (json) =>
-        json['lists'][0]['history'][0]['outcome'] = 'unknown',
-    'missing completion flag': (json) =>
-        json['lists'][0]['tasks'][0].remove('isCompleted'),
-    'wrong boolean type': (json) =>
-        json['lists'][0]['tasks'][0]['isCompleted'] = 'true',
-    'invalid priority': (json) =>
-        json['lists'][0]['tasks'][0]['priority'] = 'Urgent',
-    'blank task name': (json) => json['lists'][0]['tasks'][0]['title'] = '  ',
-    'invalid calendar date': (json) =>
-        json['lists'][0]['tasks'][0]['dueDate'] = '2026-02-31T00:00:00.000',
-    'time in a calendar date': (json) =>
-        json['lists'][0]['createdOn'] = '2026-12-04T18:00:00.000',
-    'invalid occurrence number': (json) =>
-        json['lists'][0]['tasks'][0]['occurrenceNumber'] = 0,
-    'duplicate task ID': (json) =>
-        json['lists'][0]['tasks'].add(json['lists'][0]['tasks'][0]),
-    'duplicate history ID': (json) =>
-        json['lists'][0]['history'].add(json['lists'][0]['history'][0]),
-    'duplicate list ID': (json) => json['lists'].add(json['lists'][0]),
-    'duplicate list name': (json) {
-      final duplicate = Map<String, dynamic>.from(json['lists'][0]);
-      duplicate['id'] = 'another-id';
-      duplicate['name'] = ' shopping ';
-      json['lists'].add(duplicate);
-    },
+  final corruptions = <String, String>{
+    'unknown repeat schedule': "UPDATE saved_lists SET frequency = 'monthly'",
+    'unknown completion outcome':
+        "UPDATE saved_outcomes SET outcome = 'unknown'",
+    'invalid priority': "UPDATE saved_tasks SET priority = 'Urgent'",
+    'blank task name': "UPDATE saved_tasks SET title = '  '",
+    'blank task ID': "UPDATE saved_tasks SET id = ''",
+    'blank list name': "UPDATE saved_lists SET name = '  '",
+    'blank history title': "UPDATE saved_outcomes SET task_title = ''",
+    'invalid calendar date':
+        "UPDATE saved_tasks SET due_date = '2026-02-31T00:00:00.000'",
+    'time in a calendar date':
+        "UPDATE saved_lists SET created_on = '2026-12-04T18:00:00.000'",
+    'invalid recorded date':
+        "UPDATE saved_outcomes SET recorded_at = 'invalid'",
+    'invalid occurrence number': "UPDATE saved_tasks SET occurrence_number = 0",
+    'invalid history period': "UPDATE saved_outcomes SET occurrence_number = 0",
+    'duplicate list name': "INSERT INTO saved_lists SELECT 'another-id', ' shopping ', 'different-index-value', frequency, created_on, 1 FROM saved_lists",
   };
   for (final entry in corruptions.entries) {
-    test('loading rejects ${entry.key}', () async {
+    test('loading rejects SQLite rows with ${entry.key}', () async {
       await storage.saveLists([_sampleList()]);
-      final document =
-          jsonDecode(await mainFile.readAsString()) as Map<String, dynamic>;
-      entry.value(document);
-      final corrupted = jsonEncode(document);
-      await mainFile.writeAsString(corrupted);
-
+      await inspectDatabase((db) => db.customStatement(entry.value));
       await expectLater(storage.loadLists(), throwsFormatException);
-      expect(await mainFile.readAsString(), corrupted);
+    });
+  }
+
+  final constraintFailures = <String, String>{
+    'missing completion flag': 'UPDATE saved_tasks SET is_completed = NULL',
+    'invalid boolean': 'UPDATE saved_tasks SET is_completed = 2',
+    'duplicate list ID': 'INSERT INTO saved_lists SELECT * FROM saved_lists',
+    'duplicate task ID': 'INSERT INTO saved_tasks SELECT * FROM saved_tasks',
+    'duplicate history ID':
+        'INSERT INTO saved_outcomes SELECT * FROM saved_outcomes',
+  };
+  for (final entry in constraintFailures.entries) {
+    test('SQLite prevents ${entry.key}', () async {
+      await storage.saveLists([_sampleList()]);
+      await expectLater(
+        inspectDatabase((db) => db.customStatement(entry.value)),
+        throwsA(isA<Exception>()),
+      );
+      final restored = (await storage.loadLists()).single;
+      expect(restored.name, 'Shopping');
+      expect(restored.tasks.single.isCompleted, isTrue);
+      expect(restored.history, hasLength(1));
     });
   }
 }
@@ -507,5 +699,25 @@ TaskList _sampleList() {
         outcome: CompletionOutcome.onTime,
       ),
     ],
+  );
+}
+
+// Recreates the previous SQLite schema to test the real on-disk upgrade.
+class _VersionOneDatabase extends TodoDatabase {
+  _VersionOneDatabase(super.e);
+  @override
+  int get schemaVersion => 1;
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+    onCreate: (m) async {
+      await m.createAll();
+      await customStatement(
+        'CREATE TABLE storage_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+      );
+      await customStatement(
+        "INSERT INTO storage_metadata VALUES ('legacy_import_complete', 'done')",
+      );
+    },
+    beforeOpen: super.migration.beforeOpen,
   );
 }
